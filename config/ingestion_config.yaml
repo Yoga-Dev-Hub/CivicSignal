@@ -63,3 +63,16 @@ data_quality:
   reject_duplicate_unique_keys: true
   preserve_raw_source_payload: true
   preserve_source_nulls: true
+
+
+# ============================================================
+# Databricks Configuration
+# ============================================================
+
+databricks:
+  catalog: "workspace"
+  schema: "civic_signal"
+
+  tables:
+    bronze: "bronze_311_requests"
+    silver: "silver_311_requests"
