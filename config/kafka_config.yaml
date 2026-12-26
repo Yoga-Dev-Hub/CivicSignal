@@ -1,0 +1,45 @@
+
+# ============================================================
+# CivicSignal - Kafka Configuration
+# ============================================================
+# Purpose:
+# Defines the Kafka connection, topic and message settings
+# used by the CivicSignal ingestion pipeline.
+#
+# Security:
+# Passwords and certificates must be retrieved securely.
+# Never store actual credentials in this file.
+# ============================================================
+
+kafka:
+  provider: "Aiven"
+  security_protocol: "SSL"
+
+  connection:
+    bootstrap_servers: "${KAFKA_BOOTSTRAP_SERVERS}"
+    username: "${KAFKA_USERNAME}"
+    password_secret_name: "civicsignal-kafka-password"
+    ca_certificate_secret_name: "civicsignal-kafka-ca"
+
+topic:
+  name: "civicsignal-311-events"
+  description: "New and updated NYC 311 complaint events"
+
+producer:
+  acknowledgement: "all"
+  retries: 5
+  enable_idempotence: true
+  compression_type: "gzip"
+
+message:
+  key_field: "unique_key"
+  format: "json"
+  event_type_field: "event_type"
+  event_types:
+    - "NEW"
+    - "UPDATE"
+  include_ingestion_metadata: true
+
+consumer:
+  starting_offsets: "earliest"
+  max_offsets_per_trigger: 1000

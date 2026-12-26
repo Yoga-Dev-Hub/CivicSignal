@@ -1,0 +1,65 @@
+# ============================================================
+# CivicSignal - Ingestion Configuration
+# ============================================================
+# Purpose:
+# Centralises the settings used by the ingestion pipeline.
+#
+# This file contains configuration only.
+# API credentials and passwords must never be stored here.
+# ============================================================
+
+project:
+  name: "CivicSignal"
+  source: "NYC_311_Open_Data"
+  dataset_id: "erm2-nwe9"
+
+api:
+  base_url: "https://data.cityofnewyork.us/resource/erm2-nwe9.json"
+  request_timeout_seconds: 60
+  retry_attempts: 3
+  retry_delay_seconds: 5
+  page_size: 1000
+
+execution:
+  initial_mode: "initial"
+  recurring_mode: "recurring"
+  initial_run_date: "2026-12-24"
+  recurring_date_offset_days: 2
+  timezone: "Asia/Kolkata"
+
+processing:
+  daily_record_limit: 15000
+
+  allocation:
+    update_percentage: 45
+    new_record_percentage: 55
+
+  update_selection:
+    priority: "most_recent_ingested_complaint_date"
+    comparison_key: "unique_key"
+
+    fields_to_compare:
+      - "status"
+      - "complaint_type"
+      - "descriptor"
+      - "agency"
+      - "agency_name"
+      - "borough"
+      - "incident_zip"
+      - "incident_address"
+      - "closed_date"
+      - "resolution_description"
+
+  new_record_selection:
+    date_column: "created_date"
+    date_offset_days: 2
+
+checkpoint:
+  enabled: true
+  preserve_unfinished_batches: true
+  advance_only_after_success: true
+
+data_quality:
+  reject_duplicate_unique_keys: true
+  preserve_raw_source_payload: true
+  preserve_source_nulls: true
