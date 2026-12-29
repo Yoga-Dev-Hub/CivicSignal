@@ -23,7 +23,7 @@ api:
 execution:
   initial_mode: "initial"
   recurring_mode: "recurring"
-  initial_run_date: "2026-12-24"
+  initial_run_date: "2026-12-28"
   recurring_date_offset_days: 2
   timezone: "Asia/Kolkata"
 

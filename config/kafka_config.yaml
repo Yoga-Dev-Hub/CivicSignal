@@ -21,6 +21,8 @@ kafka:
     username: "${KAFKA_USERNAME}"
     password_secret_name: "civic_signal_kafka_password"
     ca_certificate_path: "/Volumes/workspace/civic_signal/civic_signal_secure_files/Civicsignal_CA.pem"
+    security_protocol: "SASL_SSL"
+    sasl_mechanism: "SCRAM-SHA-256"
 
 topic:
   name: "civicsignal-311-events"
