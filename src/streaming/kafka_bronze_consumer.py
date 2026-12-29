@@ -3,20 +3,23 @@
 CivicSignal - Kafka to Bronze Consumer
 
 Purpose:
-Consumes CivicSignal events from Aiven Kafka using
-Databricks Spark Structured Streaming.
+Consumes NEW and UPDATE events from Aiven Kafka and appends
+them to the CivicSignal Bronze Delta table.
 
 Workflow:
-1. Load Kafka configuration.
+1. Load Kafka and ingestion configurations.
 2. Retrieve Kafka credentials securely.
-3. Read events from the configured Aiven topic.
-4. Parse the producer's JSON event envelope.
-5. Extract all 24 NYC 311 source fields.
-6. Preserve the original event and Kafka metadata.
-7. Append events into the Bronze Delta table.
-8. Maintain a persistent streaming checkpoint.
+3. Load and validate the Aiven CA certificate.
+4. Connect to the configured Kafka topic.
+5. Parse the producer's JSON event envelope.
+6. Extract all 24 NYC 311 source fields.
+7. Preserve the raw event and Kafka metadata.
+8. Validate the output against the Bronze table schema.
+9. Append events to Bronze using Structured Streaming.
+10. Maintain a persistent checkpoint.
 
-Bronze stores incoming events, not just the latest complaint state.
+Execution:
+Uses AvailableNow for scheduled incremental processing.
 """
 
 import os
@@ -36,6 +39,7 @@ from src.config_loader import load_config
 # ----------------------------------------------------------
 
 EVENT_SCHEMA = StructType([
+
     StructField("event_type", StringType(), True),
 
     StructField(
@@ -100,22 +104,31 @@ def start_bronze_consumer(spark, dbutils):
             Databricks utilities for secure secret retrieval.
 
     Returns:
-        Active Spark StreamingQuery.
+        Completed Spark StreamingQuery.
     """
 
     # ------------------------------------------------------
-    # 3. Load Kafka configuration
+    # 3. Load configurations
     # ------------------------------------------------------
 
     kafka_config = load_config("kafka_config.yaml")
+    ingestion_config = load_config("ingestion_config.yaml")
 
     connection_config = kafka_config["kafka"]["connection"]
     consumer_config = kafka_config.get("consumer", {})
 
     topic_name = kafka_config["topic"]["name"]
 
+    databricks_config = ingestion_config["databricks"]
+
+    catalog = databricks_config["catalog"]
+    schema = databricks_config["schema"]
+    table = databricks_config["tables"]["bronze"]
+
+    bronze_table = f"{catalog}.{schema}.{table}"
+
     # ------------------------------------------------------
-    # 4. Retrieve connection credentials
+    # 4. Retrieve Kafka connection credentials
     # ------------------------------------------------------
 
     bootstrap_servers = os.environ.get(
@@ -133,30 +146,44 @@ def start_bronze_consumer(spark, dbutils):
         )
 
     kafka_password = dbutils.secrets.get(
-        catalog="workspace",
-        schema="civic_signal",
+        catalog=catalog,
+        schema=schema,
         key=connection_config["password_secret_name"]
     )
 
     if not kafka_password:
-        raise ValueError("Kafka password retrieval returned empty.")
+        raise ValueError(
+            "Kafka password retrieval returned empty."
+        )
 
     # ------------------------------------------------------
     # 5. Load and validate Aiven CA certificate
     # ------------------------------------------------------
 
-    ca_certificate_path = connection_config["ca_certificate_path"]
+    ca_certificate_path = connection_config[
+        "ca_certificate_path"
+    ]
 
     if not os.path.isfile(ca_certificate_path):
         raise FileNotFoundError(
-            f"Aiven CA certificate not found: {ca_certificate_path}"
+            f"Aiven CA certificate not found: "
+            f"{ca_certificate_path}"
         )
 
-    with open(ca_certificate_path, "r", encoding="utf-8") as file:
+    with open(
+        ca_certificate_path,
+        "r",
+        encoding="utf-8"
+    ) as file:
         ca_certificate = file.read()
 
-    if "BEGIN CERTIFICATE" not in ca_certificate:
-        raise ValueError("The configured CA file is not a valid PEM certificate.")
+    if (
+        "-----BEGIN CERTIFICATE-----" not in ca_certificate
+        or "-----END CERTIFICATE-----" not in ca_certificate
+    ):
+        raise ValueError(
+            "The configured CA file is not a valid PEM certificate."
+        )
 
     # ------------------------------------------------------
     # 6. Build SASL authentication configuration
@@ -174,14 +201,16 @@ def start_bronze_consumer(spark, dbutils):
         .replace('"', '\\"')
     )
 
+    # Databricks requires its shaded Kafka login module.
     jaas_config = (
-        "org.apache.kafka.common.security.scram.ScramLoginModule required "
+        "kafkashaded.org.apache.kafka.common.security.scram."
+        "ScramLoginModule required "
         f'username="{safe_username}" '
         f'password="{safe_password}";'
     )
 
     # ------------------------------------------------------
-    # 7. Configure Spark Kafka source
+    # 7. Validate Kafka consumer settings
     # ------------------------------------------------------
 
     starting_offsets = consumer_config.get(
@@ -189,9 +218,11 @@ def start_bronze_consumer(spark, dbutils):
         "earliest"
     )
 
-    max_offsets = consumer_config.get(
-        "max_offsets_per_trigger",
-        1000
+    max_offsets = int(
+        consumer_config.get(
+            "max_offsets_per_trigger",
+            1000
+        )
     )
 
     if starting_offsets not in ("earliest", "latest"):
@@ -199,10 +230,14 @@ def start_bronze_consumer(spark, dbutils):
             "starting_offsets must be 'earliest' or 'latest'."
         )
 
-    if int(max_offsets) <= 0:
+    if max_offsets <= 0:
         raise ValueError(
             "max_offsets_per_trigger must be greater than zero."
         )
+
+    # ------------------------------------------------------
+    # 8. Configure Kafka connection
+    # ------------------------------------------------------
 
     kafka_options = {
         "kafka.bootstrap.servers": bootstrap_servers,
@@ -210,15 +245,24 @@ def start_bronze_consumer(spark, dbutils):
         "startingOffsets": starting_offsets,
         "maxOffsetsPerTrigger": str(max_offsets),
         "failOnDataLoss": "true",
-        "kafka.security.protocol": connection_config["security_protocol"],
-        "kafka.sasl.mechanism": connection_config["sasl_mechanism"],
+
+        "kafka.security.protocol": connection_config[
+            "security_protocol"
+        ],
+
+        "kafka.sasl.mechanism": connection_config[
+            "sasl_mechanism"
+        ],
+
         "kafka.sasl.jaas.config": jaas_config,
+
+        # Aiven CA certificate in PEM format.
         "kafka.ssl.truststore.type": "PEM",
         "kafka.ssl.truststore.certificates": ca_certificate
     }
 
     # ------------------------------------------------------
-    # 8. Read events from Aiven Kafka
+    # 9. Read events from Aiven Kafka
     # ------------------------------------------------------
 
     kafka_stream = (
@@ -229,7 +273,7 @@ def start_bronze_consumer(spark, dbutils):
     )
 
     # ------------------------------------------------------
-    # 9. Preserve Kafka metadata and parse JSON envelope
+    # 10. Preserve Kafka metadata and parse JSON
     # ------------------------------------------------------
 
     parsed_events = (
@@ -251,12 +295,14 @@ def start_bronze_consumer(spark, dbutils):
     )
 
     # ------------------------------------------------------
-    # 10. Extract source fields and event metadata
+    # 11. Extract all Bronze columns
     # ------------------------------------------------------
 
     bronze_events = parsed_events.select(
+
         F.col("parsed_event.event_type").alias("event_type"),
 
+        # NYC 311 source fields
         F.col("parsed_event.record.unique_key").alias("unique_key"),
         F.col("parsed_event.record.created_date").alias("created_date"),
         F.col("parsed_event.record.closed_date").alias("closed_date"),
@@ -290,18 +336,22 @@ def start_bronze_consumer(spark, dbutils):
         ),
         F.col("parsed_event.record.park_borough").alias("park_borough"),
 
+        # Raw event and ingestion metadata
         F.col("raw_event"),
         F.to_json(
             F.col("parsed_event.ingestion_metadata")
         ).alias("ingestion_metadata"),
 
+        # Kafka metadata
         F.col("kafka_key"),
         F.col("kafka_partition"),
         F.col("kafka_offset"),
         F.col("kafka_timestamp"),
 
+        # Databricks ingestion timestamp
         F.current_timestamp().alias("ingested_at"),
 
+        # Event validation
         (
             F.col("parsed_event").isNotNull()
             & F.col("parsed_event.event_type").isin("NEW", "UPDATE")
@@ -311,46 +361,54 @@ def start_bronze_consumer(spark, dbutils):
     )
 
     # ------------------------------------------------------
-    # 11. Configure Bronze Delta destination
+    # 12. Verify Bronze table schema compatibility
     # ------------------------------------------------------
 
-    databricks_config = load_config(
-        "ingestion_config.yaml"
-    )["databricks"]
+    target_schema = spark.table(bronze_table).schema
 
-    bronze_table = (
-        f'{databricks_config["catalog"]}.'
-        f'{databricks_config["schema"]}.'
-        f'{databricks_config["tables"]["bronze"]}'
+    source_signature = [
+        (field.name, field.dataType.simpleString())
+        for field in bronze_events.schema.fields
+    ]
+
+    target_signature = [
+        (field.name, field.dataType.simpleString())
+        for field in target_schema.fields
+    ]
+
+    if source_signature != target_signature:
+        raise ValueError(
+            "Kafka consumer output schema does not match "
+            f"the Bronze Delta table: {bronze_table}\n"
+            f"Consumer schema: {source_signature}\n"
+            f"Bronze schema: {target_signature}"
+        )
+
+    # ------------------------------------------------------
+    # 13. Configure persistent streaming checkpoint
+    # ------------------------------------------------------
+
+    checkpoint_path = (
+        "/Volumes/workspace/civic_signal/"
+        "civic_signal_checkpoints/"
+        "bronze_311_consumer/"
     )
 
-    
-# ----------------------------------------------------------
-# 12. Configure persistent streaming checkpoint
-# ----------------------------------------------------------
+    # ------------------------------------------------------
+    # 14. Write available Kafka events into Bronze
+    # ------------------------------------------------------
 
-checkpoint_path = (
-    "/Volumes/workspace/civic_signal/"
-    "civic_signal_checkpoints/"
-    "bronze_311_consumer/"
-)
+    streaming_query = (
+        bronze_events.writeStream
+        .format("delta")
+        .outputMode("append")
+        .option("checkpointLocation", checkpoint_path)
+        .queryName("civicsignal_kafka_to_bronze")
+        .trigger(availableNow=True)
+        .toTable(bronze_table)
+    )
 
+    # Wait until all currently available messages are processed.
+    streaming_query.awaitTermination()
 
-# ----------------------------------------------------------
-# 13. Process available Kafka messages into Bronze
-# ----------------------------------------------------------
-
-streaming_query = (
-    bronze_events.writeStream
-    .format("delta")
-    .outputMode("append")
-    .option("checkpointLocation", checkpoint_path)
-    .queryName("civicsignal_kafka_to_bronze")
-    .trigger(availableNow=True)
-    .toTable(bronze_table)
-)
-
-# Wait until all currently available messages are processed.
-streaming_query.awaitTermination()
-
-return streaming_query
+    return streaming_query
