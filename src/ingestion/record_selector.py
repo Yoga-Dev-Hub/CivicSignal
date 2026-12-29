@@ -31,6 +31,7 @@ Kafka publishing and Bronze writing are handled separately.
 
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+from src.ingestion.pagination import fetch_keyset_batch
 
 
 # ----------------------------------------------------------
@@ -302,13 +303,30 @@ def fetch_update_candidates(
         if len(batch) < current_batch_size:
             break
 
-
 # ----------------------------------------------------------
-# 6. Fetch NEW complaints
+# 6. Fetch NEW complaints using keyset pagination
 # ----------------------------------------------------------
 
-def fetch_new_records(client, run_date, date_offset, limit):
-    """Fetch complaints registered on the configured date."""
+def fetch_new_records(
+    client,
+    run_date,
+    date_offset,
+    limit,
+    batch_size=1000
+):
+    """
+    Fetch NEW complaints for the configured date using keyset
+    pagination on unique_key.
+
+    Retrieves records in batches until the requested limit
+    is reached or no more eligible records are available.
+    """
+
+    if limit <= 0:
+        return []
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than zero.")
 
     target_date = run_date - timedelta(days=date_offset)
     next_date = target_date + timedelta(days=1)
@@ -317,15 +335,58 @@ def fetch_new_records(client, run_date, date_offset, limit):
         "$where": (
             f"created_date >= '{target_date.isoformat()}T00:00:00' "
             f"AND created_date < '{next_date.isoformat()}T00:00:00'"
-        ),
-        "$order": "unique_key ASC"
+        )
     }
 
-    return client.fetch_records(
-        limit=limit,
-        query_params=query_params
-    )
+    selected_records = []
+    last_key = None
 
+    while len(selected_records) < limit:
+
+        current_batch_size = min(
+            batch_size,
+            limit - len(selected_records)
+        )
+
+        batch = fetch_keyset_batch(
+            client=client,
+            batch_size=current_batch_size,
+            last_key=last_key,
+            query_params=query_params
+        )
+
+        if not batch:
+            break
+
+        # Every record must have a unique key so the next
+        # pagination cursor can be established safely.
+        for record in batch:
+            if record.get("unique_key") is None:
+                raise ValueError(
+                    "NEW record is missing unique_key. "
+                    "Cannot continue keyset pagination."
+                )
+
+            selected_records.append(record)
+
+            if len(selected_records) >= limit:
+                break
+
+        # Advance the cursor using the final record in this batch.
+        next_key = batch[-1].get("unique_key")
+
+        if next_key is None or str(next_key) == str(last_key):
+            raise ValueError(
+                "NEW record pagination did not advance. "
+                "Stopping to prevent duplicate retrieval."
+            )
+
+        last_key = next_key
+
+        if len(batch) < current_batch_size:
+            break
+
+    return selected_records
 
 # ----------------------------------------------------------
 # 7. Main selection function
