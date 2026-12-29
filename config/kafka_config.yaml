@@ -13,13 +13,14 @@
 
 kafka:
   provider: "Aiven"
-  security_protocol: "SSL"
+  security_protocol: "SASL_SSL"
+  sasl_mechanism: "SCRAM-SHA-256"
 
   connection:
     bootstrap_servers: "${KAFKA_BOOTSTRAP_SERVERS}"
     username: "${KAFKA_USERNAME}"
-    password_secret_name: "civicsignal-kafka-password"
-    ca_certificate_secret_name: "civicsignal-kafka-ca"
+    password_secret_name: "civic_signal_kafka_password"
+    ca_certificate_path: "/Volumes/workspace/civic_signal/civic_signal_secure_files/Civicsignal_CA.pem"
 
 topic:
   name: "civicsignal-311-events"
