@@ -112,9 +112,53 @@ def normalise_value(value):
 # 2. Read matching Bronze records
 # ----------------------------------------------------------
 
+def _timestamp_order_value(value):
+    """Convert a timestamp to a comparable UTC numeric value."""
+
+    if value is None:
+        return float("-inf")
+
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return float("-inf")
+    else:
+        return float("-inf")
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    else:
+        parsed = parsed.astimezone(timezone.utc)
+
+    return parsed.timestamp()
+
+
+def _integer_order_value(value):
+    """Convert an integer ordering field without treating zero as missing."""
+
+    return -1 if value is None else int(value)
+
+
+def _bronze_event_order(row):
+    """Return deterministic ordering metadata for a Bronze event."""
+
+    return (
+        _timestamp_order_value(row.get("ingested_at")),
+        _timestamp_order_value(row.get("kafka_timestamp")),
+        _integer_order_value(row.get("kafka_partition")),
+        _integer_order_value(row.get("kafka_offset"))
+    )
+
+
 def get_bronze_records(spark, config, api_records, fields):
     """
-    Read only Bronze records matching the API candidate keys.
+    Read matching Bronze records and retain the latest event per key.
+
+    Bronze is append-only, so one unique_key can have multiple rows.
+    The latest ingested event is selected before API comparison.
     """
 
     if not api_records:
@@ -132,10 +176,19 @@ def get_bronze_records(spark, config, api_records, fields):
         return {}
 
     bronze_df = spark.table(table_name)
+    ordering_fields = [
+        "ingested_at",
+        "kafka_timestamp",
+        "kafka_partition",
+        "kafka_offset"
+    ]
+    selected_fields = list(dict.fromkeys(
+        ["unique_key", *fields, *ordering_fields]
+    ))
 
     rows = (
         bronze_df
-        .select("unique_key", *fields)
+        .select(*selected_fields)
         .filter(
             bronze_df["unique_key"]
             .cast("string")
@@ -144,10 +197,20 @@ def get_bronze_records(spark, config, api_records, fields):
         .collect()
     )
 
-    return {
-        str(row["unique_key"]): row.asDict()
-        for row in rows
-    }
+    latest_by_key = {}
+
+    for row in rows:
+        row_dict = row.asDict()
+        key = str(row_dict["unique_key"])
+        current = latest_by_key.get(key)
+
+        if (
+            current is None
+            or _bronze_event_order(row_dict) > _bronze_event_order(current)
+        ):
+            latest_by_key[key] = row_dict
+
+    return latest_by_key
 
 
 # ----------------------------------------------------------
@@ -269,6 +332,9 @@ def fetch_update_candidates(
             conditions.append(cursor_condition)
 
         query_params = {
+            # SODA 2.1: request system fields and all dataset columns.
+            # Verified against the live NYC 311 resource endpoint.
+            "$select": ":*, *",
             "$where": " AND ".join(
                 f"({condition})"
                 for condition in conditions
@@ -290,36 +356,48 @@ def fetch_update_candidates(
 
         last_record = batch[-1]
 
+        # Socrata JSON responses can expose the system field with or
+        # without the leading colon depending on API compatibility.
         last_timestamp = last_record.get(":updated_at")
+        if last_timestamp is None:
+            last_timestamp = last_record.get("updated_at")
+
         last_unique_key = last_record.get("unique_key")
 
         if last_timestamp is None or last_unique_key is None:
+            missing_fields = []
+            if last_timestamp is None:
+                missing_fields.append(":updated_at (or updated_at)")
+            if last_unique_key is None:
+                missing_fields.append("unique_key")
             raise ValueError(
-                "Update pagination cannot continue because "
-                "the API response is missing :updated_at "
-                "or unique_key."
+                "Update pagination cannot continue. The API response is "
+                f"missing required cursor field(s): {', '.join(missing_fields)}. "
+                f"Returned fields: {sorted(last_record.keys())}. "
+                "The request uses SODA 2.1 $select=':*, *'."
             )
 
         if len(batch) < current_batch_size:
             break
 
 # ----------------------------------------------------------
-# 6. Fetch NEW complaints using keyset pagination
+# 6. Fetch eligible NEW complaints using keyset pagination
 # ----------------------------------------------------------
-
-def fetch_new_records(
+def fetch_eligible_new_records(
     client,
+    spark,
+    config,
     run_date,
     date_offset,
     limit,
     batch_size=1000
 ):
     """
-    Fetch NEW complaints for the configured date using keyset
-    pagination on unique_key.
+    Fetch NEW candidates page by page and exclude keys already in Bronze.
 
-    Retrieves records in batches until the requested limit
-    is reached or no more eligible records are available.
+    Pagination continues after excluded records so the requested number
+    of eligible NEW records can still be selected when available.
+    The configured created_date window remains unchanged.
     """
 
     if limit <= 0:
@@ -342,15 +420,9 @@ def fetch_new_records(
     last_key = None
 
     while len(selected_records) < limit:
-
-        current_batch_size = min(
-            batch_size,
-            limit - len(selected_records)
-        )
-
         batch = fetch_keyset_batch(
             client=client,
-            batch_size=current_batch_size,
+            batch_size=batch_size,
             last_key=last_key,
             query_params=query_params
         )
@@ -358,8 +430,6 @@ def fetch_new_records(
         if not batch:
             break
 
-        # Every record must have a unique key so the next
-        # pagination cursor can be established safely.
         for record in batch:
             if record.get("unique_key") is None:
                 raise ValueError(
@@ -367,14 +437,22 @@ def fetch_new_records(
                     "Cannot continue keyset pagination."
                 )
 
-            selected_records.append(record)
+        bronze_records = get_bronze_records(
+            spark=spark,
+            config=config,
+            api_records=batch,
+            fields=[]
+        )
 
-            if len(selected_records) >= limit:
-                break
+        eligible_records = identify_new_records(
+            batch,
+            bronze_records.keys()
+        )
 
-        # Advance the cursor using the final record in this batch.
+        remaining_capacity = limit - len(selected_records)
+        selected_records.extend(eligible_records[:remaining_capacity])
+
         next_key = batch[-1].get("unique_key")
-
         if next_key is None or str(next_key) == str(last_key):
             raise ValueError(
                 "NEW record pagination did not advance. "
@@ -383,7 +461,7 @@ def fetch_new_records(
 
         last_key = next_key
 
-        if len(batch) < current_batch_size:
+        if len(batch) < batch_size:
             break
 
     return selected_records
@@ -411,11 +489,16 @@ def select_records(client, spark, config, run_date, mode):
     processing = config["processing"]
     api_config = config["api"]
 
-    daily_limit = processing["daily_record_limit"]
+    daily_limit = int(processing["daily_record_limit"])
+    if daily_limit <= 0:
+        raise ValueError("daily_record_limit must be greater than zero.")
 
-    update_percentage = processing["allocation"][
+    update_percentage = float(processing["allocation"][
         "update_percentage"
-    ]
+    ])
+
+    if not 0 <= update_percentage <= 100:
+        raise ValueError("update_percentage must be between 0 and 100.")
 
     update_limit = int(
         daily_limit * update_percentage / 100
@@ -431,7 +514,9 @@ def select_records(client, spark, config, run_date, mode):
 
     timezone_name = execution["timezone"]
 
-    batch_size = api_config["page_size"]
+    batch_size = int(api_config["page_size"])
+    if batch_size <= 0:
+        raise ValueError("api.page_size must be greater than zero.")
 
     selected_records = []
     selected_updates = []
@@ -444,11 +529,14 @@ def select_records(client, spark, config, run_date, mode):
 
     if mode == execution["initial_mode"]:
 
-        new_records = fetch_new_records(
-            client,
-            run_date,
-            date_offset,
-            daily_limit
+        new_records = fetch_eligible_new_records(
+            client=client,
+            spark=spark,
+            config=config,
+            run_date=run_date,
+            date_offset=date_offset,
+            limit=daily_limit,
+            batch_size=batch_size
         )
 
         selected_records = [
@@ -523,11 +611,14 @@ def select_records(client, spark, config, run_date, mode):
 
         if remaining_capacity > 0:
 
-            new_records = fetch_new_records(
-                client,
-                run_date,
-                date_offset,
-                remaining_capacity
+            new_records = fetch_eligible_new_records(
+                client=client,
+                spark=spark,
+                config=config,
+                run_date=run_date,
+                date_offset=date_offset,
+                limit=remaining_capacity,
+                batch_size=batch_size
             )
 
             selected_records.extend([
@@ -544,7 +635,27 @@ def select_records(client, spark, config, run_date, mode):
         )
 
     # ------------------------------------------------------
-    # 8. PROCESSING SUMMARY
+    # 8. FINAL SELECTION INTEGRITY CHECK
+    # ------------------------------------------------------
+
+    selected_keys = [
+        str(item["record"]["unique_key"])
+        for item in selected_records
+    ]
+
+    if len(selected_keys) != len(set(selected_keys)):
+        raise RuntimeError(
+            "Duplicate unique_key detected across the selected batch. "
+            "Kafka publishing has been stopped."
+        )
+
+    if len(selected_records) > daily_limit:
+        raise RuntimeError(
+            "Selected batch exceeds the configured daily record limit."
+        )
+
+    # ------------------------------------------------------
+    # 9. PROCESSING SUMMARY
     # ------------------------------------------------------
 
     new_count = sum(
