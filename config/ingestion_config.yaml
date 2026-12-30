@@ -1,11 +1,10 @@
 # ============================================================
 # CivicSignal - Ingestion Configuration
 # ============================================================
-# Purpose:
-# Centralises the settings used by the ingestion pipeline.
-#
-# This file contains configuration only.
-# API credentials and passwords must never be stored here.
+# Initial ingestion uses its own date offset.
+# Recurring ingestion uses a separate target-data offset.
+# UPDATE lookback controls how many preceding target-data dates
+# are eligible as an existing Bronze baseline.
 # ============================================================
 
 project:
@@ -24,7 +23,7 @@ execution:
   initial_mode: "initial"
   recurring_mode: "recurring"
   initial_run_date: "2026-12-28"
-  recurring_date_offset_days: 2
+  recurring_date_offset_days: 3
   timezone: "Asia/Kolkata"
 
 processing:
@@ -37,7 +36,7 @@ processing:
   update_selection:
     priority: "most_recent_ingested_complaint_date"
     comparison_key: "unique_key"
-
+    lookback_days: 2
     fields_to_compare:
       - "status"
       - "complaint_type"
@@ -64,15 +63,9 @@ data_quality:
   preserve_raw_source_payload: true
   preserve_source_nulls: true
 
-
-# ============================================================
-# Databricks Configuration
-# ============================================================
-
 databricks:
   catalog: "workspace"
   schema: "civic_signal"
-
   tables:
     bronze: "bronze_311_requests"
     silver: "silver_311_requests"
